@@ -1,5 +1,5 @@
 //@version=5
-indicator("Gold Trend Follower - 15min Bias + 1min Entry", overlay=true, max_bars_back=500)
+indicator("Gold Trend Follower - Auto TP/SL Zones", overlay=true, max_bars_back=500)
 
 // ====================== INPUTS ======================
 htf                 = input.timeframe("15", "Higher Timeframe Bias")
@@ -7,10 +7,12 @@ st_length           = input.int(10, "Supertrend Length")
 st_factor            = input.float(3.0, "Supertrend Factor", step=0.1)
 adx_length          = input.int(14, "ADX Length")
 adx_threshold       = input.float(25.0, "Minimum ADX", step=0.5)
+sl_offset           = input.float(0.5, "SL Offset beyond Supertrend", step=0.1)
 
-show_htf_line       = input.bool(true, "Show 15min Supertrend Line")
-show_signals        = input.bool(true, "Show Buy/Sell Signals")
+show_htf_line       = input.bool(true, "Show 15min Supertrend")
+show_signals        = input.bool(true, "Show BUY/SELL Labels")
 show_table          = input.bool(true, "Show Info Table")
+show_zones          = input.bool(true, "Show Entry/SL/TP Zones")
 
 // ====================== SUPERTREND FUNCTION ======================
 f_supertrend(src, len, factor) =>
@@ -30,13 +32,13 @@ f_supertrend(src, len, factor) =>
         dir := src > st ? 1 : -1
     [st, dir]
 
-// ====================== 15-MINUTE DATA (THE BOSS) ======================
+// ====================== 15-MINUTE DATA ======================
 [htf_st, htf_dir] = request.security(syminfo.tickerid, htf, f_supertrend(hl2, st_length, st_factor), lookahead=barmerge.lookahead_off)
 
 [diplus, diminus, adx] = ta.dmi(adx_length, adx_length)
 [htf_plusDI, htf_minusDI, htf_adx] = request.security(syminfo.tickerid, htf, [diplus, diminus, adx], lookahead=barmerge.lookahead_off)
 
-// ====================== 1-MINUTE SUPERTREND (ENTRY) ======================
+// ====================== 1-MINUTE SUPERTREND ======================
 [st, dir] = f_supertrend(hl2, st_length, st_factor)
 
 // ====================== CONDITIONS ======================
@@ -46,42 +48,120 @@ adx_ok      = htf_adx >= adx_threshold
 di_buy      = htf_plusDI > htf_minusDI
 di_sell     = htf_minusDI > htf_plusDI
 
-// Signal only when 1min flips AND 15min agrees
 long_signal  = htf_is_buy  and adx_ok and di_buy  and dir == 1 and dir[1] == -1
 short_signal = htf_is_sell and adx_ok and di_sell and dir == -1 and dir[1] == 1
 
-// ====================== PLOTS ======================
-// Thick 15-minute Supertrend line (main direction)
-plot(show_htf_line ? htf_st : na, "15min Supertrend", 
-     color = htf_is_buy ? color.new(color.green, 0) : color.new(color.red, 0), 
-     linewidth=4)
+// ====================== DRAWING VARIABLES ======================
+var box slBox   = na
+var box tpBox1  = na
+var box tpBox2  = na
+var box tpBox3  = na
+var box tpBox4  = na
+var box tpBox5  = na
 
-// Thin 1-minute Supertrend
-plot(st, "1min Supertrend", 
-     color = dir == 1 ? color.new(color.teal, 70) : color.new(color.maroon, 70), 
-     linewidth=1)
+var line entryLine = na
+var line slLine    = na
+var line tp1Line   = na
+var line tp2Line   = na
+var line tp3Line   = na
+var line tp4Line   = na
+var line tp5Line   = na
 
-// Big clear signals
-plotshape(show_signals and long_signal,  title="BUY",  style=shape.labelup,   location=location.belowbar, color=color.green, text="BUY",  textcolor=color.white, size=size.large)
-plotshape(show_signals and short_signal, title="SELL", style=shape.labeldown, location=location.abovebar, color=color.red,   text="SELL", textcolor=color.white, size=size.large)
+var label entryLbl = na
+var label slLbl    = na
+var label tp1Lbl   = na
+var label tp2Lbl   = na
+var label tp3Lbl   = na
+var label tp4Lbl   = na
+var label tp5Lbl   = na
 
-// Background color according to 15min
-bgcolor(htf_is_buy ? color.new(color.green, 92) : color.new(color.red, 92))
+if show_zones and (long_signal or short_signal)
+    // Delete previous drawings
+    box.delete(slBox)
+    box.delete(tpBox1)
+    box.delete(tpBox2)
+    box.delete(tpBox3)
+    box.delete(tpBox4)
+    box.delete(tpBox5)
+    
+    line.delete(entryLine)
+    line.delete(slLine)
+    line.delete(tp1Line)
+    line.delete(tp2Line)
+    line.delete(tp3Line)
+    line.delete(tp4Line)
+    line.delete(tp5Line)
+    
+    label.delete(entryLbl)
+    label.delete(slLbl)
+    label.delete(tp1Lbl)
+    label.delete(tp2Lbl)
+    label.delete(tp3Lbl)
+    label.delete(tp4Lbl)
+    label.delete(tp5Lbl)
+    
+    float entryPrice = close
+    float slPrice = long_signal ? st - sl_offset : st + sl_offset
+    float risk = math.abs(entryPrice - slPrice)
+    
+    float tp1 = long_signal ? entryPrice + risk * 1 : entryPrice - risk * 1
+    float tp2 = long_signal ? entryPrice + risk * 2 : entryPrice - risk * 2
+    float tp3 = long_signal ? entryPrice + risk * 3 : entryPrice - risk * 3
+    float tp4 = long_signal ? entryPrice + risk * 4 : entryPrice - risk * 4
+    float tp5 = long_signal ? entryPrice + risk * 5 : entryPrice - risk * 5
+    
+    int right = bar_index + 20   // how far the zones extend
+    
+    // Light transparent colors
+    color slColor  = color.new(color.red, 85)
+    color tpColor  = color.new(color.green, 88)
+    
+    // Create boxes (zones)
+    slBox  := box.new(bar_index, entryPrice, right, slPrice, bgcolor=slColor, border_color=color.new(color.red, 50))
+    tpBox1 := box.new(bar_index, entryPrice, right, tp1, bgcolor=tpColor, border_color=color.new(color.green, 60))
+    tpBox2 := box.new(bar_index, tp1, right, tp2, bgcolor=tpColor, border_color=color.new(color.green, 60))
+    tpBox3 := box.new(bar_index, tp2, right, tp3, bgcolor=tpColor, border_color=color.new(color.green, 60))
+    tpBox4 := box.new(bar_index, tp3, right, tp4, bgcolor=tpColor, border_color=color.new(color.green, 60))
+    tpBox5 := box.new(bar_index, tp4, right, tp5, bgcolor=tpColor, border_color=color.new(color.green, 60))
+    
+    // Lines
+    entryLine := line.new(bar_index, entryPrice, right, entryPrice, color=color.blue, width=2)
+    slLine    := line.new(bar_index, slPrice, right, slPrice, color=color.red, width=2)
+    tp1Line   := line.new(bar_index, tp1, right, tp1, color=color.green, width=1)
+    tp2Line   := line.new(bar_index, tp2, right, tp2, color=color.green, width=1)
+    tp3Line   := line.new(bar_index, tp3, right, tp3, color=color.green, width=1)
+    tp4Line   := line.new(bar_index, tp4, right, tp4, color=color.green, width=1)
+    tp5Line   := line.new(bar_index, tp5, right, tp5, color=color.green, width=1)
+    
+    // Labels
+    entryLbl := label.new(right, entryPrice, "Entry", style=label.style_label_left, color=color.blue, textcolor=color.white, size=size.normal)
+    slLbl    := label.new(right, slPrice, "SL", style=label.style_label_left, color=color.red, textcolor=color.white, size=size.normal)
+    tp1Lbl   := label.new(right, tp1, "TP1", style=label.style_label_left, color=color.green, textcolor=color.white, size=size.small)
+    tp2Lbl   := label.new(right, tp2, "TP2", style=label.style_label_left, color=color.green, textcolor=color.white, size=size.small)
+    tp3Lbl   := label.new(right, tp3, "TP3", style=label.style_label_left, color=color.green, textcolor=color.white, size=size.small)
+    tp4Lbl   := label.new(right, tp4, "TP4", style=label.style_label_left, color=color.green, textcolor=color.white, size=size.small)
+    tp5Lbl   := label.new(right, tp5, "TP5", style=label.style_label_left, color=color.green, textcolor=color.white, size=size.small)
 
-// ====================== INFO TABLE ======================
+// ====================== NORMAL PLOTS ======================
+plot(show_htf_line ? htf_st : na, "15min Supertrend", color=htf_is_buy ? color.green : color.red, linewidth=4)
+plot(st, "1min Supertrend", color=dir == 1 ? color.new(color.teal, 70) : color.new(color.maroon, 70), linewidth=1)
+
+plotshape(show_signals and long_signal, title="BUY", style=shape.labelup, location=location.belowbar, color=color.green, text="BUY", textcolor=color.white, size=size.large)
+plotshape(show_signals and short_signal, title="SELL", style=shape.labeldown, location=location.abovebar, color=color.red, text="SELL", textcolor=color.white, size=size.large)
+
+bgcolor(htf_is_buy ? color.new(color.green, 93) : color.new(color.red, 93))
+
+// ====================== TABLE ======================
 var table t = table.new(position.top_right, 2, 4, bgcolor=color.new(#000000, 70), border_width=1)
 if show_table and barstate.islast
     table.cell(t, 0, 0, "15min Bias", text_color=color.white)
     table.cell(t, 1, 0, htf_is_buy ? "BUY ONLY" : "SELL ONLY", text_color=htf_is_buy ? color.lime : color.red)
-    
     table.cell(t, 0, 1, "ADX", text_color=color.white)
     table.cell(t, 1, 1, str.tostring(htf_adx, "#.#"), text_color=adx_ok ? color.lime : color.gray)
-    
     table.cell(t, 0, 2, "+DI", text_color=color.white)
     table.cell(t, 1, 2, str.tostring(htf_plusDI, "#.#"), text_color=color.lime)
-    
     table.cell(t, 0, 3, "-DI", text_color=color.white)
     table.cell(t, 1, 3, str.tostring(htf_minusDI, "#.#"), text_color=color.red)
 
-alertcondition(long_signal,  "BUY Signal",  "Gold BUY - 15min Bias")
-alertcondition(short_signal, "SELL Signal", "Gold SELL - 15min Bias")
+alertcondition(long_signal, "BUY Signal", "Gold BUY")
+alertcondition(short_signal, "SELL Signal", "Gold SELL")
