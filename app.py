@@ -29,6 +29,7 @@ import logging
 import threading
 import math
 import random
+import hashlib
 from datetime import datetime, timedelta, timezone
 
 from flask import Flask, jsonify
@@ -262,7 +263,7 @@ except Exception as _gold_import_err:
 #          signals before opening the next one so History/AutoBot IDs stay aligned.
 # 2.50.1 - Fully disable news engine startup and watchdog alerts at user's request;
 #          keep signal delivery and scanner-status fixes from 2.50.0.
-VERSION = "2.51.1"  # Fix Gold paper trade persistence when optional profit_lock_r is None; recover missing rows on close
+VERSION = "2.52.0"  # 15m Gold regime filter, TP1 partial/structure trailing, system issue reporting
 # 2.44.0 - Reconnect original multi-market V2 through smc_analysis.py; exclude
 #          Gold from new V2 scanning, use persistent dashboard switch, log scan
 #          rejections, and apply 15m/24h + 1h/48h trade-tracking windows. Public
@@ -1143,11 +1144,73 @@ def send_private_photo(image_bytes, caption=None):
 # LOGGING HELPERS
 # ==========================================================
 
+def _issue_component_for_message(message):
+    text = str(message).lower()
+    if any(x in text for x in ("telegram", "push send", "notification")): return "Telegram / Notifications"
+    if any(x in text for x in ("biquote", "twelve", "kraken", "candle", "data-scheduler", "price fetch", "market data")): return "Market Data"
+    if any(x in text for x in ("database", "database_url", "sql", "postgres", "persist", "db_", "supabase")): return "Database"
+    if "gold" in text or "engine b" in text: return "Gold Strategy"
+    if "v2" in text or "lv2" in text or "scanner" in text or "analysis" in text: return "V2 Strategy / Scanner"
+    if "watchdog" in text or "heartbeat" in text or "stuck" in text: return "Background Services"
+    return "Backend"
+
+
+def db_record_system_issue(title, message, component=None, strategy_version=None,
+                           severity="error", issue_key=None, details=None):
+    """Persist/deduplicate an operational issue without ever breaking the bot path."""
+    if not DATABASE_URL: return False
+    component = component or _issue_component_for_message(message)
+    raw_key = issue_key or (component + "|" + str(message)[:700])
+    key = hashlib.sha256(raw_key.encode("utf-8", "replace")).hexdigest()
+    try:
+        conn = get_db_connection()
+        with conn:
+            with conn.cursor() as cur:
+                cur.execute("SELECT id FROM system_issues WHERE issue_key=%s AND status='OPEN' ORDER BY id DESC LIMIT 1 FOR UPDATE", (key,))
+                existing = cur.fetchone()
+                if existing:
+                    cur.execute("""UPDATE system_issues SET last_seen=NOW(), occurrence_count=occurrence_count+1,
+                        severity=%s, title=%s, message=%s, details=%s::jsonb,
+                        strategy_version=COALESCE(%s,strategy_version) WHERE id=%s""",
+                        (severity, str(title)[:180], str(message)[:2500], json.dumps(details or {}), strategy_version, existing[0]))
+                else:
+                    cur.execute("""INSERT INTO system_issues
+                        (issue_key,component,strategy_version,severity,status,title,message,details,first_seen,last_seen,occurrence_count)
+                        VALUES (%s,%s,%s,%s,'OPEN',%s,%s,%s::jsonb,NOW(),NOW(),1)""",
+                        (key, component, strategy_version, severity, str(title)[:180], str(message)[:2500], json.dumps(details or {})))
+        conn.close()
+        return True
+    except Exception as exc:
+        # Do not call log_error here: issue persistence must not recurse.
+        logger.warning("Could not persist system issue: %s", exc)
+        return False
+
+
+def db_resolve_system_issue(issue_key):
+    if not DATABASE_URL: return False
+    key = hashlib.sha256(str(issue_key).encode("utf-8", "replace")).hexdigest()
+    try:
+        conn = get_db_connection()
+        with conn:
+            with conn.cursor() as cur:
+                cur.execute("UPDATE system_issues SET status='RESOLVED', resolved_at=NOW(), last_seen=NOW() WHERE issue_key=%s AND status='OPEN'", (key,))
+        conn.close()
+        return True
+    except Exception as exc:
+        logger.warning("Could not resolve system issue: %s", exc)
+        return False
+
+
 def log_error(msg):
     global _ops_errors
     logger.error(msg)
     with state_lock:
         _ops_errors += 1
+    text = str(msg)
+    component = _issue_component_for_message(text)
+    strategy = "V3" if component == "Gold Strategy" else ("V2" if component == "V2 Strategy / Scanner" else None)
+    db_record_system_issue("System error · " + component, text, component=component,
+                           strategy_version=strategy, severity="error")
 
 
 def log_info(msg):
@@ -1187,6 +1250,45 @@ def init_db():
         conn = get_db_connection()
         with conn:
             with conn.cursor() as cur:
+                cur.execute("""
+                    CREATE TABLE IF NOT EXISTS system_issues (
+                        id BIGSERIAL PRIMARY KEY,
+                        issue_key TEXT NOT NULL,
+                        component TEXT NOT NULL,
+                        strategy_version TEXT,
+                        severity TEXT NOT NULL DEFAULT 'error',
+                        status TEXT NOT NULL DEFAULT 'OPEN',
+                        title TEXT NOT NULL,
+                        message TEXT NOT NULL,
+                        details JSONB NOT NULL DEFAULT '{}'::jsonb,
+                        first_seen TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                        last_seen TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                        resolved_at TIMESTAMPTZ,
+                        occurrence_count INTEGER NOT NULL DEFAULT 1
+                    )
+                """)
+                cur.execute("CREATE INDEX IF NOT EXISTS system_issues_status_last_seen_idx ON system_issues (status, last_seen DESC)")
+                cur.execute("CREATE INDEX IF NOT EXISTS system_issues_component_idx ON system_issues (component, last_seen DESC)")
+                cur.execute("GRANT SELECT, INSERT, UPDATE ON TABLE system_issues TO authenticated")
+                cur.execute("GRANT USAGE, SELECT ON SEQUENCE system_issues_id_seq TO authenticated")
+                cur.execute("""
+                    DO $gold_lifecycle$
+                    BEGIN
+                      IF to_regclass('public.gold_paper_trades') IS NOT NULL THEN
+                        ALTER TABLE public.gold_paper_trades ADD COLUMN IF NOT EXISTS remaining_quantity DOUBLE PRECISION;
+                        ALTER TABLE public.gold_paper_trades ADD COLUMN IF NOT EXISTS partial_realized_pnl DOUBLE PRECISION NOT NULL DEFAULT 0;
+                        ALTER TABLE public.gold_paper_trades ADD COLUMN IF NOT EXISTS tp1_closed BOOLEAN NOT NULL DEFAULT FALSE;
+                        ALTER TABLE public.gold_paper_trades ADD COLUMN IF NOT EXISTS tp1_partial_quantity DOUBLE PRECISION NOT NULL DEFAULT 0;
+                        ALTER TABLE public.gold_paper_trades ADD COLUMN IF NOT EXISTS tp1_partial_price DOUBLE PRECISION;
+                        ALTER TABLE public.gold_paper_trades ADD COLUMN IF NOT EXISTS trailing_stop_activated BOOLEAN NOT NULL DEFAULT FALSE;
+                        ALTER TABLE public.gold_paper_trades ADD COLUMN IF NOT EXISTS last_trailing_swing DOUBLE PRECISION;
+                        ALTER TABLE public.gold_paper_trades ADD COLUMN IF NOT EXISTS exit_method TEXT;
+                        ALTER TABLE public.gold_paper_trades ADD COLUMN IF NOT EXISTS remaining_quantity_at_exit DOUBLE PRECISION;
+                        UPDATE public.gold_paper_trades SET remaining_quantity=quantity WHERE remaining_quantity IS NULL AND status='OPEN';
+                      END IF;
+                    END
+                    $gold_lifecycle$;
+                """)
                 cur.execute("""
                     CREATE TABLE IF NOT EXISTS signals (
                         signal_id TEXT PRIMARY KEY,
@@ -1261,6 +1363,7 @@ def init_db():
                         progress_pct INTEGER,
                         scan_stage TEXT,
                         scan_reason TEXT,
+                        scan_details JSONB,
                         updated_at TIMESTAMP NOT NULL,
                         PRIMARY KEY (pair, strategy_version)
                     )
@@ -1270,6 +1373,7 @@ def init_db():
                     cur.execute("ALTER TABLE pair_scan_status ADD COLUMN IF NOT EXISTS progress_pct INTEGER")
                     cur.execute("ALTER TABLE pair_scan_status ADD COLUMN IF NOT EXISTS scan_stage TEXT")
                     cur.execute("ALTER TABLE pair_scan_status ADD COLUMN IF NOT EXISTS scan_reason TEXT")
+                    cur.execute("ALTER TABLE pair_scan_status ADD COLUMN IF NOT EXISTS scan_details JSONB")
                     cur.execute("UPDATE pair_scan_status SET strategy_version = 'V2' WHERE strategy_version IS NULL")
                     # Drop legacy single-column PK so (pair, strategy_version) can coexist
                     cur.execute("""
@@ -1463,34 +1567,30 @@ def db_create_gold_paper_trade(payload):
                 if not row:
                     raise RuntimeError("Gold signal counter row is missing; run the supplied SQL migration")
                 number = int(row[0])
-                # The runner currently includes profit_lock_r=None in its open
-                # event. dict.get(key, default) preserves that None, but the
-                # database column is NOT NULL. Normalize optional values before
-                # INSERT so the counter increment and trade row commit together.
                 profit_lock_r = payload.get("profit_lock_r")
-                if profit_lock_r is None:
-                    profit_lock_r = 0.0
+                if profit_lock_r is None: profit_lock_r = 0.0
                 take_profit_r = payload.get("take_profit_r")
-                if take_profit_r is None:
-                    take_profit_r = 5.0
+                if take_profit_r is None: take_profit_r = 5.0
                 cur.execute("""
                     INSERT INTO gold_paper_trades (
                         trade_id, signal_number, strategy_name, pair, direction,
                         entry_time, entry_price, stop_loss, risk_amount, risk_percent,
                         quantity, point_value, initial_risk_per_unit, initial_balance,
                         balance_after, status, hold_bars, active_stop_loss, take_profit,
-                        profit_lock_r, take_profit_r, breakeven_activated
-                    ) VALUES (%s,%s,'Gold Reversal Scalper',%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,'OPEN',%s,%s,%s,%s,%s,FALSE)
+                        profit_lock_r, take_profit_r, breakeven_activated,
+                        remaining_quantity, partial_realized_pnl, tp1_closed,
+                        tp1_partial_quantity, tp1_partial_price, trailing_stop_activated,
+                        last_trailing_swing
+                    ) VALUES (%s,%s,'Gold Reversal Scalper',%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,
+                              'OPEN',%s,%s,%s,%s,%s,FALSE,%s,0,FALSE,0,NULL,FALSE,NULL)
                 """, (
-                    payload["trade_id"], number, payload.get("pair", "XAU/USD"),
-                    payload["direction"], payload.get("entry_time"), payload["entry"],
-                    payload["sl"], payload.get("risk_amount"), payload.get("risk_percent"),
-                    payload.get("quantity"), payload.get("point_value"),
+                    payload["trade_id"], number, payload.get("pair", "XAU/USD"), payload["direction"],
+                    payload.get("entry_time"), payload["entry"], payload["sl"], payload.get("risk_amount"),
+                    payload.get("risk_percent"), payload.get("quantity"), payload.get("point_value"),
                     payload.get("initial_risk_per_unit"), payload.get("balance_before"),
                     payload.get("balance_before"), payload.get("hold_bars", 0),
-                    payload.get("active_stop_loss", payload.get("sl")),
-                    payload.get("take_profit"), profit_lock_r,
-                    take_profit_r,
+                    payload.get("active_stop_loss", payload.get("sl")), payload.get("take_profit"),
+                    profit_lock_r, take_profit_r, payload.get("quantity"),
                 ))
         return number
     finally:
@@ -1504,147 +1604,167 @@ def db_update_gold_paper_progress(payload):
     try:
         with conn:
             with conn.cursor() as cur:
-                cur.execute("""SELECT signal_number, reached_milestones
-                    FROM gold_paper_trades WHERE trade_id=%s AND status='OPEN' FOR UPDATE""",
-                    (payload.get("trade_id"),))
+                cur.execute("SELECT signal_number, reached_milestones FROM gold_paper_trades WHERE trade_id=%s AND status='OPEN' FOR UPDATE",
+                            (payload.get("trade_id"),))
                 old = cur.fetchone()
                 if not old:
                     return {"newly_reached": [], "signal_number": None}
                 old_milestones = set(old[1] or [])
-                new_milestones = set(payload.get("reached_milestones") or [])
+                milestone_values = payload.get("reached_milestones")
+                new_milestones = set(milestone_values or [])
+                milestones_to_store = sorted(new_milestones) if milestone_values is not None else None
                 cur.execute("""
-                    UPDATE gold_paper_trades SET current_price=%s, unrealized_pnl=%s,
-                        current_rr=%s, max_favorable_r=GREATEST(max_favorable_r,%s),
-                        reached_milestones=%s, hold_bars=%s, last_processed_bar=%s,
+                    UPDATE gold_paper_trades SET current_price=COALESCE(%s,current_price), unrealized_pnl=COALESCE(%s,unrealized_pnl),
+                        current_rr=COALESCE(%s,current_rr), max_favorable_r=GREATEST(max_favorable_r,COALESCE(%s,0)),
+                        reached_milestones=COALESCE(%s,reached_milestones), hold_bars=COALESCE(%s,hold_bars),
+                        last_processed_bar=COALESCE(%s,last_processed_bar),
                         active_stop_loss=COALESCE(%s,active_stop_loss),
                         take_profit=COALESCE(%s,take_profit),
                         breakeven_activated=COALESCE(%s,breakeven_activated),
-                        breakeven_time=COALESCE(%s,breakeven_time), updated_at=NOW()
+                        breakeven_time=COALESCE(%s,breakeven_time),
+                        remaining_quantity=COALESCE(%s,remaining_quantity),
+                        partial_realized_pnl=COALESCE(%s,partial_realized_pnl),
+                        tp1_closed=COALESCE(%s,tp1_closed),
+                        tp1_partial_quantity=COALESCE(%s,tp1_partial_quantity),
+                        tp1_partial_price=COALESCE(%s,tp1_partial_price),
+                        trailing_stop_activated=COALESCE(%s,trailing_stop_activated),
+                        last_trailing_swing=COALESCE(%s,last_trailing_swing),
+                        balance_after=COALESCE(%s,balance_after), updated_at=NOW()
                     WHERE trade_id=%s AND status='OPEN'
                 """, (
-                    payload.get("current_price"), payload.get("unrealized_pnl"),
-                    payload.get("current_rr"), payload.get("max_favorable_r", 0),
-                    sorted(new_milestones), payload.get("hold_bars", 0),
-                    payload.get("bar_time"), payload.get("active_stop_loss"),
-                    payload.get("take_profit"), payload.get("breakeven_activated"),
-                    payload.get("breakeven_time"), payload.get("trade_id"),
+                    payload.get("current_price"), payload.get("unrealized_pnl"), payload.get("current_rr"),
+                    payload.get("max_favorable_r"), milestones_to_store, payload.get("hold_bars"),
+                    payload.get("bar_time"), payload.get("active_stop_loss"), payload.get("take_profit"),
+                    payload.get("breakeven_activated"), payload.get("breakeven_time"),
+                    payload.get("remaining_quantity"), payload.get("partial_realized_pnl"),
+                    payload.get("tp1_closed"), payload.get("tp1_partial_quantity"),
+                    payload.get("tp1_partial_price"), payload.get("trailing_stop_activated"),
+                    payload.get("last_trailing_swing"), payload.get("balance_after"), payload.get("trade_id"),
                 ))
-                return {
-                    "signal_number": int(old[0]),
-                    "newly_reached": sorted(new_milestones - old_milestones),
-                }
+                return {"signal_number": int(old[0]), "newly_reached": sorted(new_milestones-old_milestones)}
     finally:
         conn.close()
 
 
 def db_update_gold_last_processed_bar(payload):
-    if not DATABASE_URL:
-        return
-    conn = get_db_connection()
+    if not DATABASE_URL: return
+    conn=get_db_connection()
     try:
         with conn:
             with conn.cursor() as cur:
                 cur.execute("UPDATE gold_signal_counter SET last_processed_bar=%s WHERE id=1", (payload.get("bar_time"),))
-    finally:
-        conn.close()
+    finally: conn.close()
 
 
 def db_close_gold_paper_trade(payload):
-    if not DATABASE_URL:
-        return False
-    conn = get_db_connection()
+    if not DATABASE_URL: return False
+    conn=get_db_connection()
     try:
         with conn:
             with conn.cursor() as cur:
                 cur.execute("""
                     UPDATE gold_paper_trades SET status=%s, exit_time=%s, exit_price=%s,
                         exit_reason=%s, result=%s, pnl=%s, realized_rr=%s,
-                        max_favorable_r=GREATEST(max_favorable_r,%s),
-                        reached_milestones=%s, hold_bars=%s,
-                        balance_after=%s, active_stop_loss=COALESCE(%s,active_stop_loss),
-                        take_profit=COALESCE(%s,take_profit),
-                        breakeven_activated=COALESCE(%s,breakeven_activated),
-                        breakeven_time=COALESCE(%s,breakeven_time), updated_at=NOW()
-                    WHERE trade_id=%s AND status='OPEN'
-                    RETURNING signal_number
+                        max_favorable_r=GREATEST(max_favorable_r,%s), reached_milestones=%s,
+                        hold_bars=%s, balance_after=%s, active_stop_loss=COALESCE(%s,active_stop_loss),
+                        take_profit=COALESCE(%s,take_profit), breakeven_activated=COALESCE(%s,breakeven_activated),
+                        breakeven_time=COALESCE(%s,breakeven_time),
+                        remaining_quantity=COALESCE(%s,remaining_quantity),
+                        partial_realized_pnl=COALESCE(%s,partial_realized_pnl),
+                        tp1_closed=COALESCE(%s,tp1_closed), tp1_partial_quantity=COALESCE(%s,tp1_partial_quantity),
+                        tp1_partial_price=COALESCE(%s,tp1_partial_price),
+                        trailing_stop_activated=COALESCE(%s,trailing_stop_activated),
+                        last_trailing_swing=COALESCE(%s,last_trailing_swing),
+                        exit_method=COALESCE(%s,exit_method),
+                        remaining_quantity_at_exit=COALESCE(%s,remaining_quantity_at_exit), updated_at=NOW()
+                    WHERE trade_id=%s AND status='OPEN' RETURNING signal_number
                 """, (
-                    payload.get("result", "BREAKEVEN"), payload.get("exit_time"),
-                    payload.get("exit_price"), payload.get("exit_reason"),
-                    payload.get("result"), payload.get("pnl", 0),
-                    payload.get("realized_rr", payload.get("pnl_r", 0)),
-                    payload.get("max_favorable_r", 0), payload.get("reached_milestones") or [],
-                    payload.get("hold_bars", 0), payload.get("balance_after"),
-                    payload.get("active_stop_loss"), payload.get("take_profit"),
-                    payload.get("breakeven_activated"), payload.get("breakeven_time"),
-                    payload.get("trade_id"),
+                    payload.get("result", "BREAKEVEN"), payload.get("exit_time"), payload.get("exit_price"),
+                    payload.get("exit_reason"), payload.get("result"), payload.get("pnl", 0),
+                    payload.get("realized_rr", payload.get("pnl_r", 0)), payload.get("max_favorable_r", 0),
+                    payload.get("reached_milestones") or [], payload.get("hold_bars", 0), payload.get("balance_after"),
+                    payload.get("active_stop_loss"), payload.get("take_profit"), payload.get("breakeven_activated"),
+                    payload.get("breakeven_time"), payload.get("remaining_quantity_at_exit", payload.get("remaining_quantity")),
+                    payload.get("partial_realized_pnl"), payload.get("tp1_closed"), payload.get("tp1_partial_quantity"),
+                    payload.get("tp1_partial_price"), payload.get("trailing_stop_activated"), payload.get("last_trailing_swing"),
+                    payload.get("exit_method"), payload.get("remaining_quantity_at_exit"), payload.get("trade_id"),
                 ))
-                row = cur.fetchone()
-                if row:
-                    return True
-
-                # Recovery path: if the opening INSERT failed (for example,
-                # because of a nullable optional field) but the in-memory paper
-                # engine later closed the trade, persist the completed trade
-                # directly from its close payload instead of losing the ledger
-                # record. This is idempotent by trade_id.
-                cur.execute("""SELECT signal_number, status FROM gold_paper_trades
-                    WHERE trade_id=%s FOR UPDATE""", (payload.get("trade_id"),))
-                existing = cur.fetchone()
-                if existing:
-                    return str(existing[1]).upper() != "OPEN"
-
-                cur.execute("""UPDATE gold_signal_counter
-                    SET last_number=last_number+1 WHERE id=1
-                    RETURNING last_number""")
-                counter_row = cur.fetchone()
-                if not counter_row:
-                    raise RuntimeError("Gold signal counter row is missing during close recovery")
-                recovered_number = int(counter_row[0])
-                result = str(payload.get("result") or "BREAKEVEN").upper()
-                if result not in ("WIN", "LOSS", "BREAKEVEN"):
-                    result = "BREAKEVEN"
-                entry = payload.get("entry_price")
-                original_sl = payload.get("stop_loss")
-                exit_price = payload.get("exit_price")
-                realized_rr = payload.get("realized_rr", payload.get("pnl_r", 0.0))
-                cur.execute("""INSERT INTO gold_paper_trades (
-                    trade_id, signal_number, strategy_name, pair, direction,
-                    entry_time, entry_price, stop_loss, risk_amount, risk_percent,
-                    quantity, point_value, initial_risk_per_unit, initial_balance,
-                    balance_after, status, current_price, unrealized_pnl, current_rr,
-                    max_favorable_r, reached_milestones, hold_bars, exit_time,
-                    exit_price, exit_reason, result, pnl, realized_rr,
-                    active_stop_loss, take_profit, profit_lock_r, take_profit_r,
-                    breakeven_activated, breakeven_time
-                ) VALUES (
-                    %s,%s,'Gold Reversal Scalper',%s,%s,%s,%s,%s,%s,%s,
-                    %s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,
-                    %s,%s,0.0,5.0,%s,%s
-                )""", (
-                    payload.get("trade_id"), recovered_number,
-                    payload.get("pair", "XAU/USD"), payload.get("direction"),
-                    payload.get("entry_time"), entry, original_sl,
-                    payload.get("risk_amount"), payload.get("risk_percent"),
-                    payload.get("quantity"), payload.get("point_value"),
-                    payload.get("initial_risk_per_unit"), payload.get("initial_balance"),
-                    payload.get("balance_after"), result, exit_price,
-                    payload.get("pnl", 0.0), realized_rr,
-                    payload.get("max_favorable_r", 0.0),
-                    payload.get("reached_milestones") or [], payload.get("hold_bars", 0),
-                    payload.get("exit_time"), exit_price, payload.get("exit_reason"),
-                    result, payload.get("pnl", 0.0), realized_rr,
-                    payload.get("active_stop_loss", original_sl),
-                    payload.get("take_profit"),
-                    payload.get("breakeven_activated", False),
-                    payload.get("breakeven_time"),
+                row=cur.fetchone()
+                if row: return True
+                # Idempotent recovery path for a trade whose opening row was not persisted.
+                cur.execute("SELECT signal_number,status FROM gold_paper_trades WHERE trade_id=%s FOR UPDATE", (payload.get("trade_id"),))
+                existing=cur.fetchone()
+                if existing: return str(existing[1]).upper()!="OPEN"
+                cur.execute("UPDATE gold_signal_counter SET last_number=last_number+1 WHERE id=1 RETURNING last_number")
+                counter=cur.fetchone()
+                if not counter: raise RuntimeError("Gold signal counter row is missing during close recovery")
+                number=int(counter[0]); result=str(payload.get("result") or "BREAKEVEN").upper()
+                if result not in ("WIN","LOSS","BREAKEVEN"): result="BREAKEVEN"
+                cur.execute("""
+                    INSERT INTO gold_paper_trades (
+                        trade_id,signal_number,strategy_name,pair,direction,entry_time,entry_price,stop_loss,
+                        risk_amount,risk_percent,quantity,point_value,initial_risk_per_unit,initial_balance,balance_after,
+                        status,current_price,unrealized_pnl,current_rr,max_favorable_r,reached_milestones,hold_bars,
+                        exit_time,exit_price,exit_reason,result,pnl,realized_rr,active_stop_loss,take_profit,
+                        profit_lock_r,take_profit_r,breakeven_activated,breakeven_time,remaining_quantity,
+                        partial_realized_pnl,tp1_closed,tp1_partial_quantity,tp1_partial_price,trailing_stop_activated,
+                        last_trailing_swing,exit_method,remaining_quantity_at_exit
+                    ) VALUES (
+                        %s,%s,'Gold Reversal Scalper',%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,
+                        %s,%s,0,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,0,5,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s
+                    )
+                """, (
+                    payload.get("trade_id"),number,payload.get("pair","XAU/USD"),payload.get("direction"),
+                    payload.get("entry_time"),payload.get("entry_price"),payload.get("stop_loss"),payload.get("risk_amount"),
+                    payload.get("risk_percent"),payload.get("quantity"),payload.get("point_value"),payload.get("initial_risk_per_unit"),
+                    payload.get("initial_balance"),payload.get("balance_after"),result,payload.get("exit_price"),
+                    payload.get("current_rr",0),payload.get("max_favorable_r",0),payload.get("reached_milestones") or [],
+                    payload.get("hold_bars",0),payload.get("exit_time"),payload.get("exit_price"),payload.get("exit_reason"),
+                    result,payload.get("pnl",0),payload.get("realized_rr",payload.get("pnl_r",0)),
+                    payload.get("active_stop_loss",payload.get("stop_loss")),payload.get("take_profit"),
+                    payload.get("breakeven_activated",False),payload.get("breakeven_time"),payload.get("remaining_quantity_at_exit",0),
+                    payload.get("partial_realized_pnl",0),payload.get("tp1_closed",False),payload.get("tp1_partial_quantity",0),
+                    payload.get("tp1_partial_price"),payload.get("trailing_stop_activated",False),payload.get("last_trailing_swing"),
+                    payload.get("exit_method"),payload.get("remaining_quantity_at_exit",0),
                 ))
-                log_error(
-                    f"Gold paper trade {payload.get('trade_id')} was missing its open row; "
-                    f"recovered completed ledger entry as Signal #{recovered_number}."
-                )
+                log_error(f"Gold paper trade {payload.get('trade_id')} was missing its open row; recovered completed ledger entry as Signal #{number}.")
                 return True
-    finally:
-        conn.close()
+    finally: conn.close()
+
+
+def db_get_gold_open_state():
+    """Return persisted balance/open position, including TP1 partial-close state."""
+    if not DATABASE_URL: return {}
+    conn=get_db_connection()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("""SELECT trade_id,direction,entry_time,entry_price,stop_loss,risk_amount,quantity,
+                initial_risk_per_unit,initial_balance,balance_after,hold_bars,current_price,unrealized_pnl,current_rr,
+                max_favorable_r,reached_milestones,last_processed_bar,active_stop_loss,take_profit,
+                breakeven_activated,breakeven_time,remaining_quantity,partial_realized_pnl,tp1_closed,
+                tp1_partial_quantity,tp1_partial_price,trailing_stop_activated,last_trailing_swing
+                FROM gold_paper_trades WHERE status='OPEN' ORDER BY signal_number DESC LIMIT 1""")
+            row=cur.fetchone()
+            cur.execute("SELECT balance_after FROM gold_paper_trades WHERE status <> 'OPEN' ORDER BY signal_number DESC LIMIT 1")
+            balance_row=cur.fetchone()
+            cur.execute("SELECT direction,exit_time,exit_reason FROM gold_paper_trades WHERE status <> 'OPEN' ORDER BY signal_number DESC LIMIT 1")
+            closed_row=cur.fetchone()
+            cur.execute("SELECT last_processed_bar FROM gold_signal_counter WHERE id=1")
+            last_row=cur.fetchone(); last_bar=last_row[0] if last_row else None
+            if row and row[2] is not None and (last_bar is None or row[2]>last_bar): last_bar=row[2]
+            if row and row[16] is not None and (last_bar is None or row[16]>last_bar): last_bar=row[16]
+            if closed_row and closed_row[1] is not None and (last_bar is None or closed_row[1]>last_bar): last_bar=closed_row[1]
+            balance=float(row[9] if row[9] is not None else row[8]) if row else (float(balance_row[0]) if balance_row and balance_row[0] is not None else 1000.0)
+            names=["trade_id","direction","entry_time","entry_price","stop_loss","risk_amount","quantity",
+                "initial_risk_per_unit","initial_balance","balance_after","hold_bars","current_price","unrealized_pnl","current_rr",
+                "max_favorable_r","reached_milestones","last_processed_bar","active_stop_loss","take_profit",
+                "breakeven_activated","breakeven_time","remaining_quantity","partial_realized_pnl","tp1_closed",
+                "tp1_partial_quantity","tp1_partial_price","trailing_stop_activated","last_trailing_swing"]
+            position=dict(zip(names,row)) if row else None
+            if position: position["reached_milestones"]=list(position.get("reached_milestones") or [])
+            last_closed={"direction":closed_row[0],"exit_time":closed_row[1],"exit_reason":closed_row[2]} if closed_row else None
+            return {"balance":balance,"position":position,"last_processed_bar":last_bar,"last_closed_trade":last_closed}
+    finally: conn.close()
 
 
 def db_get_gold_paper_trades(limit=100):
@@ -1659,66 +1779,15 @@ def db_get_gold_paper_trades(limit=100):
                 max_favorable_r, reached_milestones, hold_bars, exit_time, exit_price,
                 exit_reason, result, pnl, realized_rr, balance_after,
                 active_stop_loss, take_profit, breakeven_activated, profit_lock_r,
-                take_profit_r, breakeven_time
+                take_profit_r, breakeven_time, remaining_quantity, partial_realized_pnl,
+                tp1_closed, tp1_partial_quantity, tp1_partial_price, trailing_stop_activated,
+                last_trailing_swing, exit_method, remaining_quantity_at_exit
                 FROM gold_paper_trades ORDER BY signal_number DESC LIMIT %s""", (int(limit),))
             names = [d[0] for d in cur.description]
             return [dict(zip(names, row)) for row in cur.fetchall()]
     finally:
         conn.close()
 
-
-def db_get_gold_open_state():
-    """Return the persisted balance and open position for runner recovery."""
-    if not DATABASE_URL:
-        return {}
-    conn = get_db_connection()
-    try:
-        with conn.cursor() as cur:
-            cur.execute("""SELECT trade_id, direction, entry_time, entry_price, stop_loss,
-                risk_amount, quantity, initial_risk_per_unit, initial_balance,
-                hold_bars, current_price, unrealized_pnl, current_rr,
-                max_favorable_r, reached_milestones, last_processed_bar,
-                active_stop_loss, take_profit, breakeven_activated, breakeven_time
-                FROM gold_paper_trades WHERE status='OPEN'
-                ORDER BY signal_number DESC LIMIT 1""")
-            row = cur.fetchone()
-            cur.execute("SELECT balance_after FROM gold_paper_trades WHERE status <> 'OPEN' ORDER BY signal_number DESC LIMIT 1")
-            balance_row = cur.fetchone()
-            cur.execute("SELECT direction, exit_time, exit_reason FROM gold_paper_trades WHERE status <> 'OPEN' ORDER BY signal_number DESC LIMIT 1")
-            closed_row = cur.fetchone()
-            cur.execute("SELECT last_processed_bar FROM gold_signal_counter WHERE id=1")
-            last_bar_row = cur.fetchone()
-            last_processed_bar = last_bar_row[0] if last_bar_row else None
-            if row and row[2] is not None and (last_processed_bar is None or row[2] > last_processed_bar):
-                # The open event is emitted at the completed entry candle. If
-                # the process died before its progress/checkpoint event, do not
-                # replay that entry candle as if the position existed earlier.
-                last_processed_bar = row[2]
-            if row and row[15] is not None and (last_processed_bar is None or row[15] > last_processed_bar):
-                last_processed_bar = row[15]
-            # A close can be committed just before a process crash, while the
-            # separate candle checkpoint has not yet been written. Never replay
-            # the already-closed candle as if the position were still open.
-            if closed_row and closed_row[1] is not None:
-                if last_processed_bar is None or closed_row[1] > last_processed_bar:
-                    last_processed_bar = closed_row[1]
-            balance = float(row[8]) if row else (float(balance_row[0]) if balance_row and balance_row[0] is not None else 1000.0)
-            position = None
-            last_closed_trade = None
-            if closed_row:
-                last_closed_trade = {"direction": closed_row[0], "exit_time": closed_row[1], "exit_reason": closed_row[2]}
-            if row:
-                position = dict(zip([
-                    "trade_id", "direction", "entry_time", "entry_price", "stop_loss",
-                    "risk_amount", "quantity", "initial_risk_per_unit", "initial_balance",
-                    "hold_bars", "current_price", "unrealized_pnl", "current_rr",
-                    "max_favorable_r", "reached_milestones", "last_processed_bar",
-                    "active_stop_loss", "take_profit", "breakeven_activated", "breakeven_time"
-                ], row))
-                position["reached_milestones"] = list(position.get("reached_milestones") or [])
-            return {"balance": balance, "position": position, "last_processed_bar": last_processed_bar, "last_closed_trade": last_closed_trade}
-    finally:
-        conn.close()
 
 
 def db_insert_signal(pair, market_type, timeframe, direction, result, signal_id, strategy_version="CORE", strategy_variant=None):
@@ -1873,6 +1942,15 @@ def db_update_pair_status(pair, market_type, trend, status, confidence=None, dir
                         direction = EXCLUDED.direction,
                         updated_at = EXCLUDED.updated_at
                 """, (pair, sv, market_type, trend, status, confidence, direction, datetime.utcnow()))
+                if status in ("MARKET_CLOSED", "DISABLED", "NO_DATA"):
+                    stage_map = {
+                        "MARKET_CLOSED": ("Market closed", "Waiting for the next market session"),
+                        "DISABLED": ("Strategy disabled", "Engine A V2 is switched off"),
+                        "NO_DATA": ("Waiting for market data", "Required higher-timeframe candles are unavailable"),
+                    }
+                    stage_text, reason_text = stage_map[status]
+                    cur.execute("UPDATE pair_scan_status SET scan_stage=%s, scan_reason=%s, scan_details=NULL WHERE pair=%s AND strategy_version=%s",
+                                (stage_text, reason_text, pair, sv))
 
                 if previous_status is not None and previous_status != status:
                     conf_text = f" ({confidence}%)" if confidence is not None else ""
@@ -1907,23 +1985,31 @@ def db_update_gold_scan_status(payload):
     direction = str(payload.get("direction") or "").upper() or None
     if direction not in ("BUY", "SELL"):
         direction = None
+    htf = payload.get("higher_timeframe") or {}
+    trend = str(htf.get("bias") or direction or "").upper() or None
+    if trend not in ("BUY", "SELL"):
+        trend = None
+    scan_details = {"higher_timeframe": htf, "data": payload.get("data_details") or {},
+                    "bias_timeframe": payload.get("bias_timeframe", "15m")}
     changed = False
     try:
         conn = get_db_connection()
         with conn:
             with conn.cursor() as cur:
                 cur.execute("""
-                    SELECT status, scan_stage, scan_reason
+                    SELECT status, scan_stage, scan_reason, scan_details
                     FROM pair_scan_status
                     WHERE pair = %s AND COALESCE(strategy_version, 'V2') = %s
                 """, (pair, sv))
                 old = cur.fetchone()
-                changed = old is None or old[0] != status or old[1] != stage or old[2] != reason
+                old_details = (old[3] or {}) if old else {}
+                old_htf = old_details.get("higher_timeframe", {}) if isinstance(old_details, dict) else {}
+                changed = old is None or old[0] != status or old[1] != stage or old[2] != reason or old_htf != htf
                 cur.execute("""
                     INSERT INTO pair_scan_status
                         (pair, strategy_version, market_type, trend, status, confidence,
-                         direction, progress_pct, scan_stage, scan_reason, updated_at)
-                    VALUES (%s, %s, 'forex', %s, %s, NULL, %s, %s, %s, %s, %s)
+                         direction, progress_pct, scan_stage, scan_reason, scan_details, updated_at)
+                    VALUES (%s, %s, 'forex', %s, %s, NULL, %s, %s, %s, %s, %s::jsonb, %s)
                     ON CONFLICT (pair, strategy_version) DO UPDATE SET
                         market_type = EXCLUDED.market_type,
                         trend = EXCLUDED.trend,
@@ -1933,8 +2019,9 @@ def db_update_gold_scan_status(payload):
                         progress_pct = EXCLUDED.progress_pct,
                         scan_stage = EXCLUDED.scan_stage,
                         scan_reason = EXCLUDED.scan_reason,
+                        scan_details = EXCLUDED.scan_details,
                         updated_at = EXCLUDED.updated_at
-                """, (pair, sv, direction, status, direction, progress, stage, reason, datetime.utcnow()))
+                """, (pair, sv, trend, status, direction, progress, stage, reason, json.dumps(scan_details), datetime.utcnow()))
                 if changed:
                     cur.execute("""
                         INSERT INTO activity_log (event_type, message, strategy_version, created_at)
@@ -3804,6 +3891,12 @@ def db_insert_strategy_scan_log(
                         json.dumps(details or {}),
                     ),
                 )
+                if sv == "V2":
+                    stage = str(failed_gate or outcome or "Scanning")[:160]
+                    reason_text = str(reason or "")[:500] or None
+                    cur.execute("""UPDATE pair_scan_status SET scan_stage=%s, scan_reason=%s, scan_details=%s::jsonb,
+                        updated_at=%s WHERE pair=%s AND strategy_version='V2'""",
+                        (stage, reason_text, json.dumps(details or {}), datetime.utcnow(), pair))
         conn.close()
     except Exception as e:
         log_error("strategy_scan_log insert failed for %s %s: %s" % (pair, strategy_version, e))
@@ -4078,11 +4171,16 @@ def safe_analyze(pair, market_type):
         from smc_analysis import get_trend_direction
         candles_4h = get_candles(pair, "4h", market_type)
         if not candles_4h or len(candles_4h) < 200:
+            reason = "Fewer than 200 completed 4H candles are available"
             db_update_pair_status(pair, market_type, None, "NO_DATA", None, None, strategy_version="V2")
             db_insert_strategy_scan_log(pair, market_type, "V2", "4h", None, False, "NO_DATA",
-                                        failed_gate="higher_timeframe_data", reason="Fewer than 200 4H candles",
+                                        failed_gate="higher_timeframe_data", reason=reason,
                                         details={"candle_count": len(candles_4h or []), "trend_4h": None})
+            db_record_system_issue("V2 market data unavailable", f"{pair}: {reason}", component="Market Data",
+                                   strategy_version="V2", severity="warning", issue_key=f"v2-data-unavailable:{pair}",
+                                   details={"pair": pair, "timeframe": "4h", "candle_count": len(candles_4h or [])})
             return
+        db_resolve_system_issue(f"v2-data-unavailable:{pair}")
         trend_4h = get_trend_direction(candles_4h)
         if trend_4h not in ("BUY", "SELL"):
             db_update_pair_status(pair, market_type, None, "NO_TREND", None, None, strategy_version="V2")
@@ -4605,7 +4703,31 @@ def start_background_threads():
 
                     if event_type == "gold_scan_update":
                         scan_payload = dict(payload or {})
+                        snap = str(scan_payload.get("snapshot_status") or "").upper()
+                        scan_state = str(scan_payload.get("status") or "").upper()
+                        if not is_forex_open() and scan_state in ("DATA_UNAVAILABLE", "STALE_DATA", "WAITING_FOR_CANDLE"):
+                            scan_payload.update({"status":"MARKET_CLOSED", "stage":"Gold market closed · waiting for the next trading session", "reason":"market_closed"})
+                            snap = "MARKET_CLOSED"
                         changed = db_update_gold_scan_status(scan_payload)
+                        scan_state = str(scan_payload.get("status") or "").upper()
+                        if snap in ("NO_DATA", "DATA_UNAVAILABLE") or scan_state == "DATA_UNAVAILABLE":
+                            db_record_system_issue("Gold market data unavailable", str(scan_payload.get("reason") or scan_payload.get("stage") or "No completed Gold candles"),
+                                component="Market Data", strategy_version="V3", severity="warning", issue_key="gold-data-unavailable",
+                                details={"candles_1m":scan_payload.get("candles_1m"),"candles_5m":scan_payload.get("candles_5m"),"candles_15m":scan_payload.get("candles_15m"),"data_details":scan_payload.get("data_details")})
+                        else:
+                            db_resolve_system_issue("gold-data-unavailable")
+                        if snap == "STALE_DATA" or scan_state == "STALE_DATA":
+                            db_record_system_issue("Gold candle feed is stale", str(scan_payload.get("reason") or scan_payload.get("stage") or "Waiting for fresh candles"),
+                                component="Market Data", strategy_version="V3", severity="warning", issue_key="gold-stale-data",
+                                details={"candles_1m":scan_payload.get("candles_1m"),"candles_5m":scan_payload.get("candles_5m"),"candles_15m":scan_payload.get("candles_15m"),"data_details":scan_payload.get("data_details")})
+                        else:
+                            db_resolve_system_issue("gold-stale-data")
+                        if scan_state == "ERROR":
+                            db_record_system_issue("Gold scanner error", str(scan_payload.get("reason") or scan_payload.get("stage") or "Unknown scanner error"),
+                                component="Gold Strategy", strategy_version="V3", severity="error", issue_key="gold-scan-error")
+                        else:
+                            db_resolve_system_issue("gold-scan-error")
+                            db_resolve_system_issue("gold-runner-error")
                         if changed:
                             outcome = str(scan_payload.get("status") or "NO_SETUP").upper()
                             reason = str(scan_payload.get("reason") or "")
@@ -4623,6 +4745,10 @@ def start_background_threads():
                                     "snapshot_status": scan_payload.get("snapshot_status"),
                                     "candles_1m": scan_payload.get("candles_1m"),
                                     "candles_5m": scan_payload.get("candles_5m"),
+                                    "candles_15m": scan_payload.get("candles_15m"),
+                                    "data_details": scan_payload.get("data_details"),
+                                    "higher_timeframe": scan_payload.get("higher_timeframe"),
+                                    "bias_timeframe": "15m",
                                     "confirmation_timeframe": "5m",
                                 },
                             )
@@ -4649,13 +4775,43 @@ def start_background_threads():
                         send_private_message(
                             f"🟡 *{display}*\n"
                             f"*{number_text}*\n"
-                            f"*{pair}* · *{direction}* · 1m entry / 5m confirmation\n"
+                            f"*{pair}* · *{direction}* · 1m entry / 5m confirm / 15m bias\n"
                             f"Entry: `{entry}`\n"
                             f"Original Stop Loss: `{sl}`\n"
-                            f"Targets: TP1 +1R · TP2 +2R · TP3 +3R · TP4 +4R · TP5 +5R\n"
-                            f"Stop ladder: TP2 locks +1R, TP3 locks +2R, TP4 locks +3R\n"
-                            f"TP5 closes the full position; otherwise original/active stop or confirmed opposite reversal"
+                            f"TP1 +1R closes 25%; remaining 75% stays open toward TP5 (+5R).\n"
+                            f"After TP1, stop trails only behind confirmed 1m swing structure with an ATR buffer.\n"
+                            f"A confirmed opposite signal can still close/reverse the position."
                         )
+
+                    elif event_type == "gold_tp1_partial_closed":
+                        try:
+                            db_update_gold_paper_progress({**(payload or {}),
+                                "current_price": payload.get("partial_price"),
+                                "remaining_quantity": payload.get("remaining_quantity"),
+                                "partial_realized_pnl": payload.get("partial_realized_pnl"),
+                                "tp1_closed": True,
+                                "tp1_partial_quantity": payload.get("partial_quantity"),
+                                "tp1_partial_price": payload.get("partial_price"),
+                                "balance_after": payload.get("balance_after"),
+                                "reached_milestones": payload.get("reached_milestones") or [],
+                                "bar_time": payload.get("bar_time")})
+                            db_log_activity("trade_progress", f"{display} {payload.get('direction')} TP1 reached · 25% closed · 75% remains", strategy_version=sv)
+                            send_private_message(f"🟢 *{display} · TP1 reached*\n25% closed at `{payload.get('partial_price')}`.\nRealized partial P/L: `{payload.get('partial_realized_pnl')}`\nRemaining position: 75% · structure trailing active after confirmed swing.")
+                        except Exception as partial_error:
+                            log_error(f"Gold TP1 partial-close persistence failed: {partial_error}")
+
+                    elif event_type == "gold_structure_stop_advanced":
+                        try:
+                            db_update_gold_paper_progress({**(payload or {}),
+                                "current_price": payload.get("active_stop_loss"),
+                                "active_stop_loss": payload.get("active_stop_loss"),
+                                "trailing_stop_activated": True,
+                                "last_trailing_swing": payload.get("swing_level"),
+                                "bar_time": payload.get("bar_time")})
+                            db_log_activity("trade_progress", f"{display} {payload.get('direction')} structure stop advanced to {payload.get('active_stop_loss')}", strategy_version=sv)
+                            send_private_message(f"🛡️ *{display} · Structure stop advanced*\nConfirmed swing: `{payload.get('swing_level')}`\nNew protective stop: `{payload.get('active_stop_loss')}`")
+                        except Exception as trail_error:
+                            log_error(f"Gold structure trailing-stop persistence failed: {trail_error}")
 
                     elif event_type == "gold_stop_milestone_advanced":
                         try:
@@ -4718,6 +4874,8 @@ def start_background_threads():
                         )
 
                     elif event_type == "gold_runner_error":
+                        db_record_system_issue("Gold runner stopped or failed", str(payload.get("error") or "Unknown runner error"),
+                            component="Gold Strategy", strategy_version="V3", severity="critical", issue_key="gold-runner-error")
                         send_private_message(
                             f"🟡 {display} runner error: {payload.get('error')}"
                         )
