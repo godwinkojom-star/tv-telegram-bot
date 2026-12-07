@@ -36,6 +36,12 @@ class BiQuoteAdapterTests(unittest.TestCase):
         self.assertEqual(len(df), 1)
         self.assertAlmostEqual(df.iloc[0]["close"], 4061.4)
 
+    def test_duplicate_timestamps_are_counted_and_deduplicated(self):
+        duplicate = [dict(SAMPLE_BARS[0]), dict(SAMPLE_BARS[0])]
+        df = bq.bars_to_dataframe(duplicate, drop_open=True)
+        self.assertEqual(len(df), 1)
+        self.assertEqual(df.attrs.get("duplicate_candles_dropped"), 1)
+
     def test_bars_malformed_skipped(self):
         bad = SAMPLE_BARS + [{"openTime": "bad", "open": "x"}]
         df = bq.bars_to_dataframe(bad, drop_open=True)
@@ -48,14 +54,37 @@ class BiQuoteAdapterTests(unittest.TestCase):
             def json(self):
                 return {"symbol": "XAUUSD", "interval": "1m", "bars": SAMPLE_BARS}
 
-        with mock.patch("scalper.biquote_adapter.requests.get", return_value=Resp()):
-            # clear cache
+        with mock.patch("scalper.biquote_adapter.requests.get", return_value=Resp()), \
+             mock.patch.object(pd.Timestamp, "now", return_value=pd.Timestamp("2026-10-27T17:27:30Z")):
             with bq._cache_lock:
                 bq._cache.clear()
             df, meta = bq.fetch_ohlc("1m", limit=20, use_cache=False)
         self.assertIsNotNone(df)
         self.assertEqual(meta["state"], "FRESH")
         self.assertEqual(len(df), 1)
+
+    def test_stale_completed_candle_is_flagged(self):
+        class Resp:
+            status_code = 200
+            def json(self): return {"symbol":"XAUUSD","interval":"1m","bars":SAMPLE_BARS}
+        with mock.patch("scalper.biquote_adapter.requests.get", return_value=Resp()), \
+             mock.patch.object(pd.Timestamp, "now", return_value=pd.Timestamp("2026-10-27T18:00:00Z")):
+            with bq._cache_lock: bq._cache.clear()
+            df, meta=bq.fetch_ohlc("1m",limit=20,use_cache=False)
+        self.assertIsNotNone(df); self.assertEqual(meta["state"],"STALE")
+        self.assertGreater(meta["candle_age_seconds"],90)
+
+    def test_incomplete_latest_candles_are_not_used(self):
+        bars=[dict(SAMPLE_BARS[0]),dict(SAMPLE_BARS[1])]
+        bars[0].pop("isOpen",None); bars[1].pop("isOpen",None)
+        class Resp:
+            status_code=200
+            def json(self): return {"symbol":"XAUUSD","interval":"1m","bars":bars}
+        with mock.patch("scalper.biquote_adapter.requests.get",return_value=Resp()), \
+             mock.patch.object(pd.Timestamp,"now",return_value=pd.Timestamp("2026-10-27T17:26:30Z")):
+            with bq._cache_lock: bq._cache.clear()
+            df,meta=bq.fetch_ohlc("1m",limit=20,use_cache=False)
+        self.assertIsNone(df); self.assertEqual(meta["state"],"NO_DATA")
 
     def test_fetch_http_error(self):
         class Resp:

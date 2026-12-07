@@ -25,6 +25,7 @@ REQUEST_TIMEOUT = float(os.environ.get("BIQUOTE_TIMEOUT", "12"))
 # Gold-specific freshness (seconds). Independent of main app OHLC_CACHE_SECONDS.
 DEFAULT_1M_MAX_AGE = 90.0
 DEFAULT_5M_MAX_AGE = 360.0
+DEFAULT_15M_MAX_AGE = 960.0
 DEFAULT_LIMIT = 300
 
 # Simple process-local cache to avoid request storms from dashboard polls.
@@ -105,8 +106,10 @@ def bars_to_dataframe(bars: List[Dict[str, Any]], drop_open: bool = True) -> pd.
         return pd.DataFrame(columns=["open", "high", "low", "close", "volume"])
 
     df = pd.DataFrame(rows)
+    duplicate_count = int(df.duplicated(subset=["_ts"], keep="last").sum())
     df = df.drop_duplicates(subset=["_ts"], keep="last")
     df = df.set_index("_ts").sort_index()
+    df.attrs["duplicate_candles_dropped"] = duplicate_count
     df.index.name = None
     return df[["open", "high", "low", "close", "volume"]]
 
@@ -136,21 +139,22 @@ def fetch_ohlc(
     now = time.time()
     ttl = max_age_seconds
     if ttl is None:
-        ttl = DEFAULT_1M_MAX_AGE if interval == "1m" else DEFAULT_5M_MAX_AGE
+        ttl = {"1m": DEFAULT_1M_MAX_AGE, "5m": DEFAULT_5M_MAX_AGE, "15m": DEFAULT_15M_MAX_AGE, "1h": 4500.0}.get(interval, DEFAULT_5M_MAX_AGE)
 
     if use_cache:
         with _cache_lock:
             hit = _cache.get(cache_key)
-        if hit and (now - hit["fetched_at"]) < ttl and hit.get("df") is not None and not hit["df"].empty:
-            age = now - hit["fetched_at"]
-            return hit["df"].copy(), {
-                "state": "FRESH" if age <= ttl else "STALE",
-                "age_seconds": age,
-                "error": None,
-                "fetched_at": hit["fetched_at"],
-                "source": "biquote_cache",
-                "bars": len(hit["df"]),
-            }
+        if hit and (now - hit["fetched_at"]) < min(ttl, 15.0) and hit.get("df") is not None and not hit["df"].empty:
+            cached = hit["df"].copy()
+            last_open = cached.index[-1]
+            now_ts = pd.Timestamp.now(tz="UTC")
+            if last_open.tzinfo is None: last_open = last_open.tz_localize("UTC")
+            candle_age = max(0.0, (now_ts - (last_open + pd.Timedelta(interval))).total_seconds())
+            state = "FRESH" if candle_age <= ttl else "STALE"
+            return cached, {"state": state, "age_seconds": now - hit["fetched_at"],
+                "candle_age_seconds": candle_age, "last_candle_open": last_open.isoformat(),
+                "error": None, "fetched_at": hit["fetched_at"], "source": "biquote_cache", "bars": len(cached),
+                "duplicate_candles_dropped": int(cached.attrs.get("duplicate_candles_dropped", 0))}
 
     url = f"{DEFAULT_BASE_URL}/{symbol}/ohlc"
     params = {"interval": interval, "limit": int(limit)}
@@ -180,69 +184,57 @@ def fetch_ohlc(
 
     df = bars_to_dataframe(bars, drop_open=True)
     if df.empty:
-        return None, {
-            "state": "NO_DATA",
-            "error": "no completed bars after filtering isOpen",
-            "source": "biquote",
-            "fetched_at": now,
-        }
+        return None, {"state": "NO_DATA", "error": "no completed bars after filtering isOpen", "source": "biquote", "fetched_at": now}
+
+    # Enforce candle completion using openTime + interval even when the provider
+    # omits isOpen. A request timestamp alone is not proof of fresh market data.
+    now_ts = pd.Timestamp.now(tz="UTC")
+    last_open = df.index[-1]
+    if last_open.tzinfo is None: last_open = last_open.tz_localize("UTC")
+    interval_delta = pd.Timedelta(interval)
+    completed_mask = (df.index + interval_delta) <= now_ts
+    if not bool(completed_mask.all()):
+        df = df.loc[completed_mask]
+    if df.empty:
+        return None, {"state": "NO_DATA", "error": "no completed candle available for timeframe", "source": "biquote", "fetched_at": now}
+    last_open = df.index[-1]
+    if last_open.tzinfo is None: last_open = last_open.tz_localize("UTC")
+    candle_age = max(0.0, (now_ts - (last_open + interval_delta)).total_seconds())
+    candle_state = "FRESH" if candle_age <= ttl else "STALE"
 
     with _cache_lock:
         _cache[cache_key] = {"df": df, "fetched_at": now}
 
     return df.copy(), {
-        "state": "FRESH",
-        "age_seconds": 0.0,
-        "error": None,
-        "fetched_at": now,
-        "source": "biquote",
-        "bars": len(df),
-        "raw_bar_count": len(bars),
+        "state": candle_state, "age_seconds": 0.0, "candle_age_seconds": candle_age,
+        "last_candle_open": last_open.isoformat(), "error": None, "fetched_at": now,
+        "source": "biquote", "bars": len(df), "raw_bar_count": len(bars),
+        "duplicate_candles_dropped": int(df.attrs.get("duplicate_candles_dropped", 0)),
     }
 
 
 def get_gold_bundle(
-    *,
-    limit_1m: int = DEFAULT_LIMIT,
-    limit_5m: int = DEFAULT_LIMIT,
-    max_1m_age: float = DEFAULT_1M_MAX_AGE,
-    max_5m_age: float = DEFAULT_5M_MAX_AGE,
+    *, limit_1m: int = DEFAULT_LIMIT, limit_5m: int = DEFAULT_LIMIT,
+    limit_15m: int = DEFAULT_LIMIT, max_1m_age: float = DEFAULT_1M_MAX_AGE,
+    max_5m_age: float = DEFAULT_5M_MAX_AGE, max_15m_age: float = DEFAULT_15M_MAX_AGE,
     allow_refresh: bool = True,
 ) -> Dict[str, Any]:
-    """Return a bundle compatible with data_contract.classify_bundle and the runner."""
+    """Return completed 1m, 5m and 15m snapshots for the Gold strategy."""
     df1, meta1 = fetch_ohlc("1m", limit_1m, use_cache=True, max_age_seconds=max_1m_age)
     df5, meta5 = fetch_ohlc("5m", limit_5m, use_cache=True, max_age_seconds=max_5m_age)
-
-    if not allow_refresh:
-        # already served from cache path above
-        pass
-
+    df15, meta15 = fetch_ohlc("15m", limit_15m, use_cache=True, max_age_seconds=max_15m_age)
     class _Snap:
         def __init__(self, df, meta):
             self.candles = df.to_dict("records") if df is not None and not df.empty else []
             self.df = df
-            self.age_seconds = meta.get("age_seconds")
+            self.age_seconds = meta.get("candle_age_seconds", meta.get("age_seconds"))
             self.state = meta.get("state", "NO_DATA")
             self.meta = meta
-
-    one = _Snap(df1, meta1)
-    five = _Snap(df5, meta5)
-
-    if meta1.get("state") in ("ERROR", "NO_DATA") or meta5.get("state") in ("ERROR", "NO_DATA"):
-        state = "NO_DATA"
-    elif meta1.get("state") == "STALE" or meta5.get("state") == "STALE":
-        state = "STALE_DATA"
-    else:
-        state = "READY"
-
-    return {
-        "state": state,
-        "pair": "XAU/USD",
-        "market_type": "forex",
-        "entry": one,
-        "confirmation": five,
-        "uses_shared_cache": False,
-        "provider": "biquote",
-        "meta_1m": meta1,
-        "meta_5m": meta5,
-    }
+    one, five, fifteen = _Snap(df1,meta1), _Snap(df5,meta5), _Snap(df15,meta15)
+    metas=(meta1,meta5,meta15)
+    if any(m.get("state") in ("ERROR","NO_DATA") for m in metas): state="NO_DATA"
+    elif any(m.get("state")=="STALE" for m in metas): state="STALE_DATA"
+    else: state="READY"
+    return {"state":state,"pair":"XAU/USD","market_type":"forex","entry":one,
+            "confirmation":five,"bias":fifteen,"uses_shared_cache":False,"provider":"biquote",
+            "meta_1m":meta1,"meta_5m":meta5,"meta_15m":meta15}

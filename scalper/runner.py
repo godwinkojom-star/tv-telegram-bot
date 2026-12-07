@@ -88,13 +88,17 @@ def get_closed_trades(limit: int = 100) -> List[dict]:
 def _bundle_to_frames(bundle: Dict[str, Any]):
     one = bundle.get("entry")
     five = bundle.get("confirmation")
+    fifteen = bundle.get("bias")
     df1 = getattr(one, "df", None)
     df5 = getattr(five, "df", None)
+    df15 = getattr(fifteen, "df", None)
     if df1 is None and one is not None and getattr(one, "candles", None):
         df1 = pd.DataFrame(one.candles)
     if df5 is None and five is not None and getattr(five, "candles", None):
         df5 = pd.DataFrame(five.candles)
-    return df1, df5
+    if df15 is None and fifteen is not None and getattr(fifteen, "candles", None):
+        df15 = pd.DataFrame(fifteen.candles)
+    return df1, df5, df15
 
 
 def _progress_for_evaluation(result: Dict[str, Any]) -> Dict[str, Any]:
@@ -114,6 +118,18 @@ def _progress_for_evaluation(result: Dict[str, Any]) -> Dict[str, Any]:
         pct, stage = 45, "Waiting for a confirmed 1m reversal"
     elif reason == "5m_confirmation_disagrees":
         pct, stage = 55, "1m reversal found · waiting for 5m agreement"
+    elif reason == "insufficient_15m_history":
+        pct, stage = 15, "Building 15m market-bias history"
+    elif reason == "15m_indicators_not_ready":
+        pct, stage = 20, "Preparing 15m Supertrend and ADX/DMI"
+    elif reason == "15m_supertrend_direction_disagrees":
+        pct, stage = 30, "15m Supertrend blocks the opposite direction"
+    elif reason == "15m_dmi_direction_disagrees":
+        pct, stage = 32, "15m DI direction does not confirm the setup"
+    elif reason == "15m_adx_below_threshold":
+        pct, stage = 34, "Waiting for 15m directional strength (ADX)"
+    elif reason == "15m_adx_not_rising":
+        pct, stage = 36, "Waiting for 15m ADX to strengthen"
     elif reason in ("ema_structure_too_flat", "missing_atr"):
         pct, stage = 65, "Checking market structure / chop filter"
     elif reason in ("buy_momentum_not_confirmed", "sell_momentum_not_confirmed"):
@@ -126,7 +142,11 @@ def _progress_for_evaluation(result: Dict[str, Any]) -> Dict[str, Any]:
         pct, stage = 96, "Checking stop-loss distance"
     else:
         pct, stage = 15, "Scanning · no valid setup yet"
-    return {"progress_pct": pct, "stage": stage, "status": "NO_SETUP"}
+    htf = result.get("higher_timeframe") or {}
+    if reason == "no_confirmed_1m_reversal" and htf.get("bias") in ("BUY", "SELL"):
+        pct, stage = 45, f"15m {htf['bias']} bias · waiting for a valid 1m {htf['bias']} reversal"
+    scan_status = "WAITING_CONFIRMATION" if reason in ("5m_confirmation_neutral", "5m_confirmation_disagrees") else "NO_SETUP"
+    return {"progress_pct": pct, "stage": stage, "status": scan_status}
 
 
 def _run_once() -> Dict[str, Any]:
@@ -145,27 +165,31 @@ def _run_once() -> Dict[str, Any]:
         "provider": bundle.get("provider"),
         "meta_1m": bundle.get("meta_1m"),
         "meta_5m": bundle.get("meta_5m"),
+        "meta_15m": bundle.get("meta_15m"),
     }
     if not status.ready_for_signal:
         raw_state = str(status.state or "NO_DATA").upper()
-        if raw_state in ("NO_DATA", "WAIT_FOR_FRESH_DATA", "STALE_DATA", "INSUFFICIENT_CANDLES", "INSUFFICIENT_HISTORY"):
-            progress_pct = 0 if raw_state in ("NO_DATA", "STALE_DATA", "WAIT_FOR_FRESH_DATA") else 10
+        if raw_state in ("NO_DATA", "DATA_UNAVAILABLE", "WAIT_FOR_FRESH_DATA", "STALE_DATA", "INSUFFICIENT_CANDLES", "INSUFFICIENT_HISTORY"):
+            progress_pct = 0 if raw_state in ("NO_DATA", "DATA_UNAVAILABLE", "STALE_DATA", "WAIT_FOR_FRESH_DATA") else 10
             stage = {
-                "NO_DATA": "Waiting for Gold market data",
-                "STALE_DATA": "Waiting for fresh 1m / 5m candles",
-                "WAIT_FOR_FRESH_DATA": "Waiting for fresh 1m / 5m candles",
-                "INSUFFICIENT_CANDLES": "Building 1m / 5m candle history",
-                "INSUFFICIENT_HISTORY": "Building 1m / 5m candle history",
+                "NO_DATA": "Data unavailable · waiting for the Gold candle feed",
+                "DATA_UNAVAILABLE": "Data provider has not supplied completed candles",
+                "STALE_DATA": "Waiting for fresh 1m / 5m / 15m candles",
+                "WAIT_FOR_FRESH_DATA": "Waiting for fresh 1m / 5m / 15m candles",
+                "INSUFFICIENT_CANDLES": "Building 1m / 5m / 15m candle history",
+                "INSUFFICIENT_HISTORY": "Building 1m / 5m / 15m candle history",
             }.get(raw_state, "Waiting for Gold market data")
-            scan_status = "WAITING_DATA" if progress_pct == 0 else "SCANNING"
+            if "Duplicate candle timestamps" in str(status.reason):
+                stage = "Duplicate candle timestamps detected · waiting for a clean candle feed"
+            scan_status = "DATA_UNAVAILABLE" if raw_state in ("NO_DATA", "DATA_UNAVAILABLE") else ("STALE_DATA" if raw_state == "STALE_DATA" else "WAITING_FOR_CANDLE")
         else:
             progress_pct, stage, scan_status = 0, status.reason or "Gold data not ready", "ERROR"
         details = status.details or {}
         progress_payload = {
             "status": scan_status, "progress_pct": progress_pct, "stage": stage,
             "reason": status.reason, "snapshot_status": raw_state,
-            "candles_1m": details.get("1m_bars"), "candles_5m": details.get("5m_bars"),
-            "direction": None, "last_update": pd.Timestamp.utcnow().isoformat(),
+            "candles_1m": details.get("1m_bars"), "candles_5m": details.get("5m_bars"), "candles_15m": details.get("15m_bars"),
+            "data_details": details, "direction": None, "last_update": pd.Timestamp.utcnow().isoformat(),
         }
         result.update(progress_payload)
         with _runner_lock:
@@ -173,23 +197,26 @@ def _run_once() -> Dict[str, Any]:
         _emit("gold_scan_update", progress_payload)
         return result
 
-    df1, df5 = _bundle_to_frames(bundle)
-    if df1 is None or df5 is None or df1.empty or df5.empty:
+    df1, df5, df15 = _bundle_to_frames(bundle)
+    if df1 is None or df5 is None or df15 is None or df1.empty or df5.empty or df15.empty:
         result["state"] = "NO_DATA"
         result["reason"] = "frames_empty_after_bundle"
         with _runner_lock:
             _last_status = result
         return result
 
-    diagnostic = evaluate(df1, df5, _config)
+    diagnostic = evaluate(df1, df5, _config, df15)
     progress = _progress_for_evaluation(diagnostic)
     progress_payload = {
         **progress,
         "reason": diagnostic.get("reason") or "confirmed_reversal",
-        "direction": diagnostic.get("direction"),
+        "direction": diagnostic.get("direction") or diagnostic.get("candidate_direction"),
+        "higher_timeframe": diagnostic.get("higher_timeframe"),
         "snapshot_status": status.state,
         "candles_1m": len(df1),
         "candles_5m": len(df5),
+        "candles_15m": len(df15),
+        "bias_timeframe": "15m",
         "last_update": pd.Timestamp.utcnow().isoformat(),
     }
 
@@ -204,7 +231,20 @@ def _run_once() -> Dict[str, Any]:
                     logger.exception("Could not restore persisted Gold paper position: %s", restore_error)
         prev_closed = len(_engine.closed_trades)
         prev_trade_id = _engine.position.trade_id if _engine.position else None
-        engine_status = _engine.on_bar(df1, df5)
+        engine_status = _engine.on_bar(df1, df5, df15)
+        if _engine.position is not None:
+            progress_payload["status"] = "TRADE_ACTIVE"
+            progress_payload["stage"] = f"{_engine.position.direction} paper trade active · managing TP1 partial, structure stop and TP5"
+            progress_payload["reason"] = "trade_active"
+            progress_payload["direction"] = _engine.position.direction
+        elif len(_engine.closed_trades) > prev_closed:
+            progress_payload["status"] = "NO_SETUP"
+            progress_payload["stage"] = "Trade closed · waiting for a fresh 1m reversal setup"
+            progress_payload["reason"] = "trade_closed_waiting_for_new_setup"
+        elif engine_status.get("state") == "DUPLICATE_BAR_IGNORED":
+            progress_payload["status"] = "NO_NEW_CANDLE"
+            progress_payload["stage"] = "No new completed 1m candle yet · waiting for the next close"
+            progress_payload["reason"] = "duplicate_1m_candle"
         for event_name, event_payload in _engine.drain_events():
             _emit(event_name, event_payload)
         result.update(engine_status)
@@ -232,6 +272,7 @@ def _run_once() -> Dict[str, Any]:
                 "risk_amount": p.risk_amount,
                 "risk_percent": float(_config.risk_percent),
                 "quantity": p.quantity,
+                "remaining_quantity": p.remaining_quantity,
                 "point_value": float(_config.point_value),
                 "initial_risk_per_unit": p.initial_risk_per_unit,
                 "balance_before": p.initial_balance,
@@ -254,6 +295,14 @@ def _run_once() -> Dict[str, Any]:
                 "current_rr": p.current_rr,
                 "max_favorable_r": p.max_favorable_r,
                 "reached_milestones": list(p.reached_milestones),
+                "remaining_quantity": p.remaining_quantity,
+                "partial_realized_pnl": p.partial_realized_pnl,
+                "balance_after": _engine.balance,
+                "tp1_closed": p.tp1_closed,
+                "tp1_partial_quantity": p.tp1_partial_quantity,
+                "tp1_partial_price": p.tp1_partial_price,
+                "trailing_stop_activated": p.trailing_stop_activated,
+                "last_trailing_swing": p.last_trailing_swing,
                 "hold_bars": p.hold_bars,
                 "bar_time": str(df1.index[-1]),
             })

@@ -7,6 +7,7 @@ class ScalperConfig:
     market_type: str = "forex"
     entry_timeframe: str = "1m"
     confirmation_timeframe: str = "5m"
+    bias_timeframe: str = "15m"
     fast_ema: int = 9
     slow_ema: int = 21
     confirmation_fast_ema: int = 9
@@ -28,6 +29,14 @@ class ScalperConfig:
     stop_atr_multiplier: float = 1.20
     min_stop_atr: float = 0.35
     max_stop_atr: float = 2.00
+    # 15m directional regime filter. These are provisional test settings, not optimized values.
+    supertrend_length: int = 10
+    supertrend_factor: float = 3.0
+    adx_di_length: int = 14
+    adx_length: int = 14
+    adx_minimum: float = 18.0
+    adx_must_rise: bool = True
+    require_15m_bias: bool = True
     # Confirmed opposite signals retain the existing close/reverse behavior.
     allow_immediate_reversal: bool = True
     one_position_per_direction: bool = True
@@ -39,6 +48,11 @@ class ScalperConfig:
     point_value: float = 1.0
     minimum_1m_bars: int = 100
     minimum_5m_bars: int = 100
+    minimum_15m_bars: int = 40
+    tp1_partial_percent: float = 25.0
+    structure_trail_atr_buffer: float = 0.20
+    structure_trail_left_bars: int = 2
+    structure_trail_right_bars: int = 2
 
     def with_risk(self, risk_percent: float) -> "ScalperConfig":
         rp=float(risk_percent)

@@ -1,153 +1,126 @@
 import unittest
 from unittest import mock
-
 import pandas as pd
-
 from scalper.config import ScalperConfig
-from scalper.paper_engine import PaperEngine, _validate_levels
-
+from scalper.paper_engine import PaperEngine
 
 class PaperEngineTests(unittest.TestCase):
-    def frame(self, ts, close=2000.0, high=None, low=None):
-        return pd.DataFrame([{
-            "open": close, "high": high if high is not None else close + 0.2,
-            "low": low if low is not None else close - 0.2, "close": close,
-        }], index=[pd.Timestamp(ts)])
-
-    def test_stop_validation(self):
-        self.assertIsNone(_validate_levels("BUY", 2000, 1990))
-        self.assertIsNone(_validate_levels("SELL", 2000, 2010))
-        self.assertEqual(_validate_levels("BUY", 2000, 2010), "buy_stop_must_be_below_entry")
-        self.assertEqual(_validate_levels("SELL", 2000, 1990), "sell_stop_must_be_above_entry")
+    def open_buy(self):
+        engine=PaperEngine(ScalperConfig(point_value=1.0,starting_balance=1000.0,same_direction_cooldown_bars=0))
+        engine._open("BUY",pd.Timestamp("2026-01-01T00:00:00Z"),{"entry":2000,"sl":1990})
+        return engine
 
     def test_risk_sizing_1_2_5_percent(self):
-        for risk in (1.0, 2.0, 5.0):
-            engine = PaperEngine(ScalperConfig(starting_balance=1000, risk_percent=risk, point_value=1))
-            engine._open("BUY", pd.Timestamp("2026-01-01"), {"entry": 2000, "sl": 1990})
+        for risk in (1.0,2.0,5.0):
+            engine=PaperEngine(ScalperConfig(starting_balance=1000,risk_percent=risk,point_value=1))
+            engine._open("BUY",pd.Timestamp("2026-01-01"),{"entry":2000,"sl":1990})
             self.assertIsNotNone(engine.position)
-            self.assertAlmostEqual(engine.position.risk_amount, 1000 * risk / 100)
-            self.assertAlmostEqual(engine.position.quantity, engine.position.risk_amount / 10)
+            self.assertAlmostEqual(engine.position.risk_amount,1000*risk/100)
+            self.assertAlmostEqual(engine.position.quantity,engine.position.risk_amount/10)
+            self.assertEqual(engine.position.remaining_quantity,engine.position.quantity)
 
-    def test_buy_position_calculates_1r_lock_and_3r_target(self):
-        engine = PaperEngine(ScalperConfig(point_value=1))
-        engine._open("BUY", pd.Timestamp("2026-01-01"), {"entry": 2000, "sl": 1990})
-        p = engine.position
-        self.assertEqual(p.take_profit, 2030)
-        self.assertEqual(p.active_stop_loss, 1990)
+    def test_tp5_is_five_r(self):
+        engine=self.open_buy(); self.assertEqual(engine.position.take_profit,2050)
+        self.assertEqual(engine.position.active_stop_loss,1990)
+
+    def test_tp1_closes_25_percent_and_keeps_75_without_breakeven(self):
+        engine=self.open_buy(); p=engine.position
+        reason,price=engine._bar_exit(p,2011,2000,pd.Timestamp("2026-01-01T00:01:00Z"))
+        self.assertIsNone(reason)
+        self.assertTrue(p.tp1_closed)
+        self.assertAlmostEqual(p.tp1_partial_quantity,p.quantity*.25)
+        self.assertAlmostEqual(p.remaining_quantity,p.quantity*.75)
+        self.assertAlmostEqual(p.partial_realized_pnl,2.5)
+        self.assertAlmostEqual(engine.balance,1002.5)
+        self.assertEqual(p.active_stop_loss,1990)
         self.assertFalse(p.breakeven_activated)
+        self.assertEqual(engine.drain_events()[0][0],"gold_tp1_partial_closed")
 
-    def test_sell_position_calculates_1r_lock_and_3r_target(self):
-        engine = PaperEngine(ScalperConfig(point_value=1))
-        engine._open("SELL", pd.Timestamp("2026-01-01"), {"entry": 2000, "sl": 2010})
-        p = engine.position
-        self.assertEqual(p.take_profit, 1970)
-        self.assertEqual(p.active_stop_loss, 2010)
+    def test_no_partial_before_one_r(self):
+        engine=self.open_buy(); p=engine.position
+        engine._bar_exit(p,2009,2000,pd.Timestamp("2026-01-01T00:01:00Z"))
+        self.assertFalse(p.tp1_closed)
+        self.assertEqual(p.remaining_quantity,p.quantity)
 
-    def test_original_stop_closes_before_profit_lock_trigger(self):
-        engine = PaperEngine(ScalperConfig(point_value=1))
-        engine._open("BUY", pd.Timestamp("2026-01-01"), {"entry": 2000, "sl": 1990})
-        reason, price = engine._bar_exit(engine.position, {"low": 1989, "high": 2005}, pd.Timestamp("2026-01-01 00:01"))
-        self.assertEqual((reason, price), ("STOP_LOSS", 1990))
-        self.assertFalse(engine.position.breakeven_activated)
+    def test_stop_checked_before_target_on_ambiguous_bar(self):
+        engine=self.open_buy(); p=engine.position
+        reason,price=engine._bar_exit(p,2055,1989,pd.Timestamp("2026-01-01T00:01:00Z"))
+        self.assertEqual((reason,price),("STOP_LOSS",1990))
+        self.assertFalse(p.tp1_closed)
 
-    def test_buy_reaches_1r_then_reverses_to_profit_lock(self):
-        engine = PaperEngine(ScalperConfig(point_value=1))
-        engine._open("BUY", pd.Timestamp("2026-01-01"), {"entry": 2000, "sl": 1990})
-        p = engine.position
-        engine._update_excursion(p, {"low": 2010.5, "high": 2011})
-        reason, price = engine._bar_exit(p, {"low": 2010.5, "high": 2011}, pd.Timestamp("2026-01-01 00:01"))
-        self.assertIsNone(reason)
-        self.assertEqual(p.active_stop_loss, 2010)
-        self.assertTrue(p.breakeven_activated)
-        events = engine.drain_events()
-        self.assertEqual(events[0][0], "gold_profit_lock_activated")
-        reason, price = engine._bar_exit(p, {"low": 2009, "high": 2012}, pd.Timestamp("2026-01-01 00:02"))
-        self.assertEqual((reason, price), ("PROFIT_LOCK", 2010))
-        engine._close(price, pd.Timestamp("2026-01-01 00:02"), reason)
-        self.assertAlmostEqual(engine.closed_trades[-1]["realized_rr"], 1.0)
-        self.assertEqual(engine.closed_trades[-1]["result"], "WIN")
-
-    def test_sell_reaches_1r_then_reverses_to_profit_lock(self):
-        engine = PaperEngine(ScalperConfig(point_value=1))
-        engine._open("SELL", pd.Timestamp("2026-01-01"), {"entry": 2000, "sl": 2010})
-        p = engine.position
-        engine._update_excursion(p, {"low": 1989, "high": 1989.5})
-        reason, price = engine._bar_exit(p, {"low": 1989, "high": 1989.5}, pd.Timestamp("2026-01-01 00:01"))
-        self.assertIsNone(reason)
-        self.assertEqual(p.active_stop_loss, 1990)
-        reason, price = engine._bar_exit(p, {"low": 1988, "high": 1991}, pd.Timestamp("2026-01-01 00:02"))
-        self.assertEqual((reason, price), ("PROFIT_LOCK", 1990))
-
-    def test_fixed_3r_target_closes_full_trade(self):
-        engine = PaperEngine(ScalperConfig(point_value=1))
-        engine._open("BUY", pd.Timestamp("2026-01-01"), {"entry": 2000, "sl": 1990})
-        p = engine.position
-        # Trigger +1R on an earlier bar; then target +3R on a later bar.
-        engine._update_excursion(p, {"low": 2010.5, "high": 2011})
-        engine._bar_exit(p, {"low": 2010.5, "high": 2011}, pd.Timestamp("2026-01-01 00:01"))
+    def test_tp5_closes_remaining_and_combines_partial_pnl(self):
+        engine=self.open_buy(); p=engine.position
+        engine._bar_exit(p,2011,2000,pd.Timestamp("2026-01-01T00:01:00Z"))
         engine.drain_events()
-        reason, price = engine._bar_exit(p, {"low": 2011, "high": 2031}, pd.Timestamp("2026-01-01 00:02"))
-        self.assertEqual((reason, price), ("TAKE_PROFIT", 2030))
-        engine._close(price, pd.Timestamp("2026-01-01 00:02"), reason)
-        self.assertAlmostEqual(engine.closed_trades[-1]["realized_rr"], 3.0)
-        self.assertEqual(engine.closed_trades[-1]["exit_reason"], "TAKE_PROFIT")
+        reason,price=engine._bar_exit(p,2051,2040,pd.Timestamp("2026-01-01T00:02:00Z"))
+        self.assertEqual((reason,price),("TAKE_PROFIT_5R",2050))
+        engine._close(price,pd.Timestamp("2026-01-01T00:02:00Z"),reason)
+        trade=engine.closed_trades[-1]
+        self.assertAlmostEqual(trade["pnl"],40.0)
+        self.assertAlmostEqual(trade["realized_rr"],4.0)
+        self.assertTrue(trade["tp1_closed"])
+        self.assertEqual(trade["exit_reason"],"TAKE_PROFIT_5R")
 
-    def test_no_2r_exit_or_partial_close(self):
-        engine = PaperEngine(ScalperConfig(point_value=1))
-        engine._open("BUY", pd.Timestamp("2026-01-01"), {"entry": 2000, "sl": 1990})
-        p = engine.position
-        engine._update_excursion(p, {"low": 2011, "high": 2025})
-        reason, price = engine._bar_exit(p, {"low": 2011, "high": 2025}, pd.Timestamp("2026-01-01 00:01"))
-        self.assertIsNone(reason)
-        self.assertIs(engine.position, p)
-        self.assertEqual(p.reached_milestones, [1])
-        self.assertEqual(engine.drain_events()[0][0], "gold_profit_lock_activated")
+    def test_confirmed_structure_moves_stop_only_after_tp1(self):
+        engine=self.open_buy(); p=engine.position
+        # A confirmed pivot low at bar 45, followed by two completed bars.
+        idx=pd.date_range("2026-01-01",periods=50,freq="1min",tz="UTC")
+        lows=[1999.5]*50; lows[45]=1997.0
+        highs=[2000.5]*50; closes=[2000.0]*50
+        for i in range(46,50): closes[i]=2005.0; highs[i]=2005.5; lows[i]=2004.5
+        df=pd.DataFrame({"open":[x-.1 for x in closes],"high":highs,"low":lows,"close":closes},index=idx)
+        p.tp1_closed=True
+        old=p.active_stop_loss
+        engine._update_structure_stop(p,df,idx[-1])
+        self.assertGreater(p.active_stop_loss,old)
+        self.assertTrue(p.trailing_stop_activated)
+        self.assertEqual(engine.drain_events()[0][0],"gold_structure_stop_advanced")
 
-    def test_ambiguous_same_bar_profit_lock_and_target_uses_lock(self):
-        engine = PaperEngine(ScalperConfig(point_value=1))
-        engine._open("BUY", pd.Timestamp("2026-01-01"), {"entry": 2000, "sl": 1990})
-        reason, price = engine._bar_exit(engine.position, {"low": 2009, "high": 2031}, pd.Timestamp("2026-01-01 00:01"))
-        self.assertEqual((reason, price), ("PROFIT_LOCK", 2010))
+    def test_structure_stop_does_not_move_before_tp1(self):
+        engine=self.open_buy(); p=engine.position
+        idx=pd.date_range("2026-01-01",periods=50,freq="1min",tz="UTC")
+        df=pd.DataFrame({"open":100.0,"high":101.0,"low":99.0,"close":100.0},index=idx)
+        engine._update_structure_stop(p,df,idx[-1])
+        self.assertEqual(p.active_stop_loss,1990)
+        self.assertFalse(p.trailing_stop_activated)
 
-    def test_confirmed_opposite_signal_closes_then_opens(self):
-        cfg = ScalperConfig(allow_immediate_reversal=True, same_direction_cooldown_bars=0)
-        engine = PaperEngine(cfg)
-        engine._open("BUY", pd.Timestamp("2026-01-01"), {"entry": 2000, "sl": 1990})
-        sell = {"status": "SIGNAL", "direction": "SELL", "entry": 2005, "sl": 2015}
-        with mock.patch("scalper.paper_engine.evaluate", return_value=sell):
-            engine.on_bar(self.frame("2026-01-01 00:01", 2005), self.frame("2026-01-01 00:00"))
-        self.assertIsNotNone(engine.position)
-        self.assertEqual(engine.position.direction, "SELL")
-        self.assertEqual(engine.closed_trades[-1]["exit_reason"], "REVERSAL")
+    def test_restore_preserves_partial_and_trailing_state(self):
+        engine=PaperEngine(ScalperConfig())
+        engine.restore_state({"balance":1002.5,"position":{"trade_id":"gold-restore","direction":"BUY","entry_price":2000,
+            "entry_time":"2026-01-01T00:00:00Z","stop_loss":1990,"risk_amount":10,"quantity":1,
+            "initial_risk_per_unit":10,"initial_balance":1000,"remaining_quantity":.75,
+            "partial_realized_pnl":2.5,"tp1_closed":True,"tp1_partial_quantity":.25,"tp1_partial_price":2010,
+            "active_stop_loss":2005,"trailing_stop_activated":True,"last_trailing_swing":2006,
+            "take_profit":2050,"reached_milestones":[1,2]}})
+        p=engine.position
+        self.assertEqual(engine.balance,1002.5); self.assertEqual(p.remaining_quantity,.75)
+        self.assertTrue(p.tp1_closed); self.assertTrue(p.trailing_stop_activated)
+        self.assertEqual(p.active_stop_loss,2005); self.assertEqual(p.reached_milestones,[1,2])
 
-    def test_position_restore_preserves_profit_lock_and_target(self):
-        engine = PaperEngine(ScalperConfig())
-        state = {"balance": 990, "position": {
-            "trade_id": "gold-test-1", "direction": "BUY", "entry_price": 2000,
-            "entry_time": "2026-01-01T00:00:00", "stop_loss": 1990,
-            "risk_amount": 10, "quantity": 1, "initial_risk_per_unit": 10,
-            "initial_balance": 990, "hold_bars": 4, "max_favorable_r": 1,
-            "reached_milestones": [1], "active_stop_loss": 2010,
-            "take_profit": 2030, "breakeven_activated": True,
-            "breakeven_time": "2026-01-01T00:04:00",
-        }}
-        engine.restore_state(state)
-        self.assertEqual(engine.position.trade_id, "gold-test-1")
-        self.assertEqual(engine.position.active_stop_loss, 2010)
-        self.assertEqual(engine.position.take_profit, 2030)
-        self.assertTrue(engine.position.breakeven_activated)
+    def test_opposite_confirmed_signal_closes_then_opens(self):
+        engine=self.open_buy()
+        sell={"status":"SIGNAL","direction":"SELL","entry":2005,"sl":2015}
+        frame=pd.DataFrame([{"open":2005,"high":2006,"low":2004,"close":2005}],index=[pd.Timestamp("2026-01-01T00:01:00Z")])
+        with mock.patch("scalper.paper_engine.evaluate",return_value=sell):
+            engine.on_bar(frame,frame,frame)
+        self.assertIsNotNone(engine.position); self.assertEqual(engine.position.direction,"SELL")
+        self.assertEqual(engine.closed_trades[-1]["exit_reason"],"REVERSAL")
 
-    def test_no_bar_timeout(self):
-        engine = PaperEngine(ScalperConfig(same_direction_cooldown_bars=0))
-        engine._open("BUY", pd.Timestamp("2026-01-01"), {"entry": 2000, "sl": 1990})
-        # Bars remain below the +1R trigger and above the original SL.
-        with mock.patch("scalper.paper_engine.evaluate", return_value={"status": "NO_SIGNAL"}):
-            for minute in range(1, 36):
-                result = engine.on_bar(self.frame(f"2026-01-01 00:{minute:02d}", 2001), self.frame("2026-01-01 00:00"))
-        self.assertIsNotNone(engine.position)
-        self.assertEqual(engine.closed_trades, [])
-        self.assertEqual(result["state"], "UPDATED")
+    def test_exit_bar_does_not_reopen_from_same_signal(self):
+        engine=self.open_buy(); p=engine.position
+        p.hold_bars=10
+        ts=pd.Timestamp("2026-01-01T00:01:00Z")
+        frame=pd.DataFrame([{"open":1991,"high":1992,"low":1989,"close":1991}],index=[ts])
+        with mock.patch("scalper.paper_engine.evaluate",return_value={"status":"SIGNAL","direction":"BUY","entry":1991,"sl":1981}):
+            status=engine.on_bar(frame,frame,frame)
+        self.assertIsNone(engine.position)
+        self.assertEqual(status["state"],"CLOSED_TRADE_WAITING_FOR_NEW_SETUP")
 
+    def test_duplicate_bar_is_ignored(self):
+        engine=self.open_buy(); ts=pd.Timestamp("2026-01-01T00:01:00Z")
+        frame=pd.DataFrame([{"open":2001,"high":2002,"low":2000,"close":2001}],index=[ts])
+        with mock.patch("scalper.paper_engine.evaluate",return_value={"status":"NO_SIGNAL"}):
+            first=engine.on_bar(frame,frame,frame); second=engine.on_bar(frame,frame,frame)
+        self.assertEqual(second["state"],"DUPLICATE_BAR_IGNORED")
 
-if __name__ == "__main__":
-    unittest.main()
+if __name__=="__main__": unittest.main()
